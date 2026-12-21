@@ -62,28 +62,39 @@ enum WindowServer {
         windows().first { $0.identity == identity && $0.layer == 0 }?.frame
     }
 
-    static func settledFrame(of identity: DesktopWindow.Identity, releasedAt: TimeInterval,
-                             cancellation: DragCancellation, ticket: UInt64,
-                             then: @escaping @MainActor @Sendable (CGRect?) -> Void) {
+    enum SettledDrag: Sendable {
+        case observed(ResizePress.Observation)
+        case noChange
+        case disappeared
+        case unsettled
+    }
+
+    static func settledDrag(_ press: ResizePress, pointer: CGPoint, lockedToHit: Bool, releasedAt: TimeInterval,
+                            cancellation: DragCancellation, ticket: UInt64,
+                            then: @escaping @MainActor @Sendable (SettledDrag) -> Void) {
         Task.detached(priority: .userInitiated) {
-            var settlement = DropFrameSettlement(releasedAt: releasedAt)
-            while cancellation.includes(ticket) {
-                guard ProcessInfo.processInfo.systemUptime <= settlement.deadline else {
-                    await then(nil)
-                    return
-                }
-                let sample = frame(of: identity)
-                switch settlement.observing(sample, at: ProcessInfo.processInfo.systemUptime) {
-                case let .settled(frame):
-                    await then(frame)
+            var settlement = DropFrameSettlement<ResizePress.Observation>(releasedAt: releasedAt)
+            let tracked = Set((press.candidates + [press.hit].compactMap { $0 }).map(\.identity))
+            var sawChange = false
+            var missing = false
+            polling: while cancellation.includes(ticket), ProcessInfo.processInfo.systemUptime <= settlement.deadline {
+                let windows = windows()
+                let next = press.observation(in: windows, pointer: pointer, travelled: true, lockedToHit: lockedToHit)
+                sawChange = sawChange || next != nil
+                missing = !tracked.isSubset(of: windows.lazy.filter { $0.layer == 0 }.map(\.identity))
+                switch settlement.observing(next, at: ProcessInfo.processInfo.systemUptime) {
+                case let .settled(observation):
+                    await then(.observed(observation))
                     return
                 case .expired:
-                    await then(nil)
-                    return
-                case let .waiting(next):
-                    settlement = next
+                    break polling
+                case let .waiting(pending):
+                    settlement = pending
                     try? await Task.sleep(for: .milliseconds(20))
                 }
+            }
+            if cancellation.includes(ticket) {
+                await then(missing ? .disappeared : (sawChange ? .unsettled : .noChange))
             }
         }
     }

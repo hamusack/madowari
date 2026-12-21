@@ -10,12 +10,18 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
 
 @MainActor final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private struct Drag {
-        let window: DesktopWindow
+        var window: DesktopWindow
         let ticket: UInt64
         let startedAt: TimeInterval
-        let resize: ResizeContext?
+        var resize: ResizeContext?
+        let press: ResizePress
+        var pointer: CGPoint
+        let contexts: [DesktopWindow.Identity: ResizeContext]
+        var travelled = false
+        var lockedToHit = false
         var motion: DragMotion
         var latest: CGRect?
+        var boundaryFrame: CGRect?
         var lastSampleAt: TimeInterval
         var mouseUpObservedAt: TimeInterval?
     }
@@ -24,7 +30,14 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
         let monitor: UUID
         let display: Display
         let placement: SnappedFrame
-        var carriedBaseline: CGRect?
+        var carried: CarriedResize?
+    }
+
+    private struct CarriedResize {
+        let window: DesktopWindow
+        let baseline: CGRect
+        let frame: CGRect
+        let boundary: CGRect
     }
 
     private struct SettlingRelease {
@@ -84,6 +97,8 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
     private var refitBusy = false
     private var refitEpoch: UInt64 = 0
     private var settlingRelease: SettlingRelease?
+    private var swapTicket: UInt64?
+    private var swapDisplacement: (ticket: UInt64, group: RefitGroup, receipt: SwapDisplacementReceipt)?
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private var canSnap: Bool { trusted == true && !paused && !settle.isPaused(at: now) }
@@ -210,7 +225,11 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
                 begin(at: point, time: event.timestamp, ticket: ticket, writing: writing, previous: previous)
             }
         case .leftMouseDragged:
-            if let drag, !drag.motion.isMove { sample(drag) }
+            if let point = event.cgEvent?.location {
+                if let drag, drag.press.travelled(to: point) { self.drag?.travelled = true }
+                drag?.pointer = point
+            }
+            if let drag, !drag.lockedToHit { sample(drag) }
             updateOverlay()
         case .leftMouseUp:
             guard let drag else { return }
@@ -228,34 +247,95 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
                        previous: SettlingRelease?) {
         let pid = ProcessInfo.processInfo.processIdentifier
         let windows = WindowServer.windows()
+        if let swapDisplacement {
+            _ = recordSwapPartial(swapDisplacement.group, frame: swapDisplacement.receipt.partial, completed: [:], windows: windows)
+        }
         let target = DragDecision.target(at: point, frontToBack: windows, ownPID: pid, writing: writing)
-        let carried = previous.flatMap { interruptedResize($0, windows: windows, regrabbed: target?.identity) }
-        guard let window = target else { return }
+        let nearby = windows.filter {
+            $0.layer == 0 && $0.identity.pid != pid && !writing.contains($0.identity)
+                && ResizePress.isNearEdge($0.frame, at: point)
+        }
+        let carried = previous.flatMap {
+            interruptedResize($0, windows: windows, regrabbed: Set(nearby.map(\.identity) + [target?.identity].compactMap { $0 }))
+        }
+        guard target != nil || !nearby.isEmpty else { return }
         let startedAt = now
-        let resize = carried ?? resizeContext(for: window, ticket: ticket, startedAt: startedAt)
-        drag = Drag(window: window, ticket: ticket, startedAt: startedAt, resize: resize,
+        let raw = Display.enumerate()
+        let ids = catalog.displayIDs(for: raw)
+        let displays = catalog.configured(raw).enumerated().compactMap { index, display in
+            ids[index].map { (id: $0, display: display) }
+        }
+        var contexts: [DesktopWindow.Identity: ResizeContext] = [:]
+        for window in nearby + [target].compactMap({ $0 }) {
+            contexts[window.identity] = resizeContext(for: window, ticket: ticket, startedAt: startedAt, displays: displays)
+        }
+        if let carried { contexts[carried.window] = carried.context }
+        let candidates = nearby.filter { contexts[$0.identity] != nil }
+        let press = ResizePress(point: point, hit: target, candidates: candidates)
+        if !nearby.isEmpty {
+            log.write("resize press ticket=\(ticket) point=(\(point.x),\(point.y)) hit=\(target.map { String($0.identity.number) } ?? "none") candidates=\(candidates.map { $0.identity.number })")
+        }
+        guard let window = target ?? candidates.first else { return }
+        let resize = contexts[window.identity]
+        drag = Drag(window: window, ticket: ticket, startedAt: startedAt, resize: resize, press: press, pointer: point, contexts: contexts,
                     motion: DragMotion(initial: window.frame), lastSampleAt: startedAt)
-        log.write("mouse down uptime=\(time) window=\(window.identity.number) app=\(bundleID(for: window.identity)) frame=\(describe(window.frame))")
+        if let target {
+            if resize != nil, canSnap { ax.captureForSwap(target, startedAt: startedAt, cancellation: cancellation, ticket: ticket) }
+            log.write("mouse down uptime=\(time) window=\(target.identity.number) app=\(bundleID(for: target.identity)) frame=\(describe(target.frame))")
+        }
     }
 
     private func sample(_ drag: Drag) {
         let sampledAt = now
-        guard sampledAt - drag.lastSampleAt >= 0.016 else { return }
-        guard let frame = WindowServer.frame(of: drag.window.identity) else {
-            cancelDrag()
-            log.write("drag cancelled: captured window disappeared id=\(drag.window.identity.number)")
+        guard drag.travelled, sampledAt - drag.lastSampleAt >= 0.016 else { return }
+        self.drag?.lastSampleAt = sampledAt
+        guard let observation = drag.press.observation(in: WindowServer.windows(), pointer: drag.pointer, travelled: true,
+                                                       lockedToHit: drag.lockedToHit) else {
+            self.drag?.latest = nil
+            self.drag?.boundaryFrame = nil
             return
         }
-        let motion = drag.motion.observing(frame)
-        if motion.didResize && !drag.motion.didResize {
-            pendingSnaps.removeValue(forKey: drag.window.identity)
+        var observed = observing(drag, observation)
+        observed.lastSampleAt = sampledAt
+        if observation.kind == .move, !drag.lockedToHit, observed.resize != nil, canSnap {
+            let current = DesktopWindow(identity: observed.window.identity, layer: observed.window.layer, frame: observation.frame)
+            ax.captureForSwap(current, startedAt: sampledAt, cancellation: cancellation, ticket: observed.ticket)
         }
-        self.drag?.motion = motion
-        self.drag?.latest = frame
-        self.drag?.lastSampleAt = sampledAt
+        if observed.motion.didResize, !drag.motion.didResize || observed.window.identity != drag.window.identity {
+            pendingSnaps.removeValue(forKey: observed.window.identity)
+        }
+        self.drag = observed
     }
 
-    private func finish(_ drag: Drag, at point: CGPoint, option: Bool, time: TimeInterval) {
+    private func observing(_ drag: Drag, _ observation: ResizePress.Observation) -> Drag {
+        var next = drag
+        next.window = observation.window
+        next.resize = observation.kind == .manualResize ? nil : drag.contexts[observation.window.identity]
+        next.motion = DragMotion(initial: observation.window.frame).observing(observation.frame)
+        next.latest = observation.frame
+        next.boundaryFrame = observation.boundaryFrame
+        if observation.kind == .move { next.lockedToHit = true }
+        return next
+    }
+
+    private func finish(_ initial: Drag, at point: CGPoint, option: Bool, time: TimeInterval) {
+        var drag = initial
+        drag.pointer = point
+        drag.travelled = drag.press.isDrag(releasedAt: point, observedTravel: drag.travelled)
+        guard drag.travelled else {
+            let pending = drag.contexts.values.first { $0.carried != nil }
+            if SplitResize.releaseAction(travelled: false, resized: false, carriesResize: pending != nil) == .applyCarriedResize,
+               let pending, let carried = pending.carried {
+                drag.window = carried.window
+                drag.resize = pending
+                drag.boundaryFrame = carried.boundary
+                log.write("resize carried ticket=\(drag.ticket) window=\(carried.window.identity.number)")
+                _ = commitResize(drag, released: carried.frame, releaseTime: time, enabled: canSnap, option: false)
+            } else if !drag.press.candidates.isEmpty {
+                log.write("resize skipped ticket=\(drag.ticket): pointer did not travel")
+            }
+            return
+        }
         let releasedAt = now
         let enabled = canSnap
         let display = display(at: point)
@@ -266,18 +346,23 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
             }
         }
         settlingRelease = SettlingRelease(drag: drag, option: option, enabled: enabled)
-        WindowServer.settledFrame(of: drag.window.identity, releasedAt: releasedAt,
-                                  cancellation: cancellation, ticket: drag.ticket) { [weak self] frame in
-            guard let self, self.cancellation.includes(drag.ticket) else { return }
-            let previous = self.settlingRelease
+        let released = drag
+        WindowServer.settledDrag(released.press, pointer: point, lockedToHit: released.lockedToHit, releasedAt: releasedAt,
+                                cancellation: cancellation, ticket: released.ticket) { [weak self] result in
+            guard let self, self.cancellation.includes(released.ticket) else { return }
             self.settlingRelease = nil
-            guard let frame else {
-                if let previous { _ = self.interruptedResize(previous, windows: WindowServer.windows()) }
-                self.log.write("release skipped: window server frame did not settle within 200 ms id=\(drag.window.identity.number)")
-                return
+            switch result {
+            case let .observed(observation):
+                let observed = self.observing(released, observation)
+                if observation.kind == .resize {
+                    self.log.write("resize chose ticket=\(released.ticket) window=\(observation.window.identity.number)")
+                }
+                self.applyDrop(observed, frame: observation.frame, point: point, option: option, enabled: enabled && self.canSnap,
+                               time: time, zone: dropZone)
+            case .noChange: self.log.write("release skipped ticket=\(released.ticket): no hit move or unambiguous pressed edge changed")
+            case .disappeared: self.log.write("release skipped ticket=\(released.ticket): a tracked window disappeared")
+            case .unsettled: self.log.write("release skipped ticket=\(released.ticket): frame did not settle within 200 ms")
             }
-            self.applyDrop(drag, frame: frame, point: point, option: option, enabled: enabled && self.canSnap,
-                           time: time, zone: dropZone)
         }
     }
 
@@ -287,14 +372,16 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
         let app = bundleID(for: window.identity)
         let motion = drag.motion.observing(frame)
         log.write("mouse up uptime=\(time) app=\(app) frame=\(describe(frame)) moved=\(motion.isMove)")
-        if motion.didResize || drag.resize?.carriedBaseline != nil {
+        let action = SplitResize.releaseAction(travelled: drag.travelled, resized: motion.didResize,
+                                              carriesResize: drag.resize?.carried != nil)
+        if action == .resize {
             refits.remove(window.identity)
-            if (drag.resize?.carriedBaseline != nil && motion.isMove)
-                || !commitResize(drag, released: frame, releaseTime: time, enabled: enabled, option: option) {
+            if !commitResize(drag, released: frame, releaseTime: time, enabled: enabled, option: option) {
                 markManual(window.identity)
             }
             return
         }
+        guard action == .ordinary else { return }
         let placement = placements.first { $0.window == window.identity && $0.actual == window.frame }
         let pending = pendingSnaps[window.identity]
         let acknowledgedAt = pending?.receipt.succeededAt
@@ -311,7 +398,8 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
         if motion.didResize || frame != window.frame || placement == nil {
             placements.removeAll { $0.window == window.identity }
         }
-        let originalSize = motion.didResize ? nil : (recoveredSize ?? placement?.originalSize)
+        let carriedSize = drag.resize.flatMap { $0.carried == nil ? nil : $0.placement.originalSize }
+        let originalSize = recoveredSize ?? placement?.originalSize ?? carriedSize
         if frame != window.frame { markManual(window.identity) }
         let decision = DragDecision.release(motion: motion, frame: frame, point: point,
                                             zone: zone?.frame, originalSize: originalSize,
@@ -323,12 +411,110 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
         case let .snap(target, originalSize):
             guard let zone else { return }
             let snap = SnapTarget(display: zone.display, zone: zone.id, originalSize: originalSize)
-            move(window.identity, current: frame, target: target, snap: snap, ticket: drag.ticket, app: app)
+            snapWithSwap(drag, current: frame, target: target, snap: snap, app: app, enabled: enabled, option: option)
         }
     }
 
+    private func snapWithSwap(_ drag: Drag, current: CGRect, target: CGRect, snap: SnapTarget, app: String,
+                              enabled: Bool, option: Bool) {
+        let dragged = drag.window.identity
+        let ticket = drag.ticket
+        guard let origin = drag.resize else {
+            move(dragged, current: current, target: target, snap: snap, ticket: ticket, app: app)
+            return
+        }
+        let raw = Display.enumerate()
+        let configured = catalog.configured(raw)
+        let source = catalog.displayIDs(for: raw).first { $0.value == origin.monitor }.flatMap { entry in
+            let display = configured[entry.key]
+            return display.zones.first { $0.id == origin.placement.zone }.map {
+                SwapOnSnap.Zone(id: $0.id, monitor: display.identity, frame: $0.rect)
+            }
+        }
+        let destination = SwapOnSnap.Zone(id: snap.zone, monitor: snap.display.identity, frame: target)
+        if source == nil { log.write("swap skipped ticket=\(ticket): source zone is unavailable") }
+        let recorded = Dictionary(uniqueKeysWithValues: placements.filter { $0.identity == destination.monitor }.map {
+            ($0.window, SnappedFrame(zone: $0.zone, frame: $0.actual, originalSize: $0.originalSize))
+        })
+        // The release marks A manual before snapping. The drag context retains its validated source.
+        let plan = SwapOnSnap.plan(dragged: dragged, from: source, to: destination, destinationZones: snap.display.zones,
+                                   frontToBack: WindowServer.windows(), recorded: recorded,
+                                   manual: manualWindows.subtracting([dragged]), ownPID: ProcessInfo.processInfo.processIdentifier,
+                                   enabled: enabled, option: option)
+        switch plan {
+        case .none:
+            return
+        case .snapOnly, .blocked:
+            if plan == .blocked { log.write("swap blocked ticket=\(ticket): same-frame occupant group is not safe to move") }
+            let changingZones = source.map { $0.id != destination.id || $0.monitor != destination.monitor } ?? false
+            move(dragged, current: current, target: target, snap: snap, ticket: ticket, app: app,
+                 completingSwap: changingZones)
+        case let .displace(group):
+            swapTicket = ticket
+            let prefix = "swap ticket=\(ticket) dragged=\(dragged.number)"
+            log.write("\(prefix) occupantWindows=\(group.jobs.map { $0.window.number }) target=\(describe(group.target))")
+            let released = DesktopWindow(identity: dragged, layer: drag.window.layer, frame: current)
+            let receipt = SwapDisplacementReceipt()
+            swapDisplacement = (ticket, group, receipt)
+            ax.refit(group, cancellation: cancellation, ticket: ticket, displacingFor: released,
+                     displacementReceipt: receipt,
+                     trace: { [log] in log.write("\(prefix) \($0)") }) { [weak self] run in
+                guard let self else { return }
+                let canContinue = self.swapTicket == ticket && self.canSnap && self.cancellation.includes(ticket)
+                    && !run.cancelled && NSEvent.pressedMouseButtons & 1 == 0
+                if self.swapTicket == ticket { self.swapTicket = nil }
+                if self.swapDisplacement?.ticket == ticket { self.swapDisplacement = nil }
+                let count = self.recordSwapDisplacement(group, run: run, predicted: receipt.partial)
+                let completion = SwapOnSnap.completion(moved: count, requested: group.jobs.count, canContinue: canContinue,
+                                                           preflight: run.swapPreflight)
+                self.log.write("\(prefix) result=\(completion.rawValue) moved=\(count) requested=\(group.jobs.count)")
+                guard completion.shouldSnapDragged else { return }
+                self.move(dragged, current: current, target: target, snap: snap, ticket: ticket, app: app,
+                          completingSwap: true)
+            }
+        }
+    }
+
+    private func recordSwapDisplacement(_ group: RefitGroup, run: RefitRun, predicted: CGRect?) -> Int {
+        // Reuse refit result matching, without leaving swap jobs in the ordinary refit queue.
+        var completedSwap = OutstandingRefits()
+        completedSwap.enqueue(group.jobs)
+        let windows = WindowServer.allOnScreenWindows()
+        let completed = completedSwap.finish(group, completedFrames: run.completedFrames, partialFrame: nil,
+                                             interrupted: run.interrupted, onScreen: windows)
+        var moved = 0
+        for job in group.jobs {
+            guard let actual = completed[job.window], actual.origin == job.target.origin,
+                  drag?.window.identity != job.window, settlingRelease?.drag.window.identity != job.window,
+                  !manualWindows.contains(job.window) else { continue }
+            refits.remove(job.window)
+            recordRefit(job, actual: actual, app: bundleID(for: job.window), countForBatch: false)
+            moved += 1
+        }
+        if run.interrupted,
+           recordSwapPartial(group, frame: run.partialFrame, completed: completed, windows: windows)
+            || recordSwapPartial(group, frame: predicted, completed: completed, windows: windows) {
+            moved += 1
+        }
+        if moved > 0 { logFinishedRefits() }
+        return moved
+    }
+
+    private func recordSwapPartial(_ group: RefitGroup, frame: CGRect?, completed: [DesktopWindow.Identity: CGRect],
+                                   windows: [DesktopWindow]) -> Bool {
+        guard let (job, actual) = SwapOnSnap.confirmedPartial(group, frame: frame, completed: completed, onScreen: windows),
+              !manualWindows.contains(job.window), pendingSnaps[job.window] == nil else { return false }
+        if !placements.contains(where: { $0.window == job.window && $0.actual == actual && $0.zone == job.zone && $0.identity == job.monitor }) {
+            // Keep the confirmed frame and original size without scheduling a continuation.
+            refits.remove(job.window)
+            recordRefit(job, actual: actual, app: bundleID(for: job.window), countForBatch: false)
+            log.write("swap recorded partial window=\(job.window.number) frame=\(describe(actual))")
+        }
+        return true
+    }
+
     private func move(_ window: DesktopWindow.Identity, current: CGRect, target: CGRect, snap: SnapTarget?,
-                      ticket: UInt64, app: String) {
+                      ticket: UInt64, app: String, completingSwap: Bool = false) {
         let operation = snap == nil ? "restore size" : "snap"
         let prefix = "\(operation) app=\(app) window=\(window.number) ticket=\(ticket)"
         log.write("\(prefix) target=\(describe(target))")
@@ -341,6 +527,7 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
             }
         }
         ax.move(window, from: current, to: target, cancellation: cancellation, ticket: ticket, sizeWrite: receipt,
+                completingSwap: completingSwap,
                 trace: { [log] in log.write("\(prefix) \($0)") }) { [weak self] result in
             guard let self else { return }
             let pendingIsCurrent = self.pendingSnaps[window]?.ticket == ticket
@@ -387,39 +574,40 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
     }
 
     private func interruptedResize(_ release: SettlingRelease, windows: [DesktopWindow],
-                                   regrabbed: DesktopWindow.Identity? = nil) -> ResizeContext? {
-        let drag = release.drag
-        let latest = windows.first { $0.identity == drag.window.identity }?.frame ?? drag.latest ?? drag.window.frame
-        let motion = drag.motion.observing(latest)
+                                   regrabbed: Set<DesktopWindow.Identity> = []) -> (window: DesktopWindow.Identity, context: ResizeContext)? {
+        let released = release.drag
+        guard let observation = released.press.observation(in: windows, pointer: released.pointer, travelled: released.travelled,
+                                                            lockedToHit: released.lockedToHit) else { return nil }
+        let drag = observing(released, observation)
         var context = drag.resize
         let committed = context.flatMap { resize in
-            resize.carriedBaseline ?? resize.display.zones.first { $0.id == resize.placement.zone }?.rect
+            resize.carried?.baseline ?? resize.display.zones.first { $0.id == resize.placement.zone }?.rect
         }
-        switch SplitResize.interruptedRelease(start: drag.window.frame, latest: latest,
-                                              resized: motion.didResize || (context?.carriedBaseline != nil && !motion.isMove),
-                                              committedZone: committed, regrabbed: regrabbed == drag.window.identity,
+        switch SplitResize.interruptedRelease(start: drag.window.frame, latest: observation.frame,
+                                              resized: observation.kind == .resize,
+                                              committedZone: committed, regrabbed: regrabbed.contains(drag.window.identity),
                                               enabled: release.enabled && canSnap, option: release.option) {
         case let .carry(baseline):
-            context?.carriedBaseline = baseline
-            return context
+            context?.carried = CarriedResize(window: observation.window, baseline: baseline,
+                                             frame: observation.frame, boundary: observation.boundaryFrame ?? observation.frame)
+            return context.map { (drag.window.identity, $0) }
         case .manual:
             markManual(drag.window.identity)
+            log.write("release skipped ticket=\(drag.ticket): drag interrupted before settlement")
             return nil
         case .unchanged:
             return nil
         }
     }
 
-    private func resizeContext(for window: DesktopWindow, ticket: UInt64, startedAt: TimeInterval) -> ResizeContext? {
+    private func resizeContext(for window: DesktopWindow, ticket: UInt64, startedAt: TimeInterval,
+                               displays: [(id: UUID, display: Display)]) -> ResizeContext? {
         if manualWindows.contains(window.identity) { return nil }
-        let raw = Display.enumerate()
-        let ids = catalog.displayIDs(for: raw)
         let recorded = placements.first { $0.window == window.identity }.map {
             SnappedFrame(zone: $0.zone, frame: $0.actual, originalSize: $0.originalSize)
         }
-        for (index, display) in catalog.configured(raw).enumerated() {
-            guard let monitor = ids[index],
-                  var placement = SplitResize.snapped(window: window, zones: display.zones,
+        for (monitor, display) in displays {
+            guard var placement = SplitResize.snapped(window: window, zones: display.zones,
                                                       recorded: recorded, excluded: false) else { continue }
             if let pending = pendingSnaps[window.identity], let ack = pending.receipt.succeededAt,
                let size = pending.size.originalSize(startingAt: window.frame.size, didResize: false,
@@ -434,14 +622,25 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
 
     private func commitResize(_ drag: Drag, released: CGRect, releaseTime: TimeInterval, enabled: Bool,
                               option: Bool) -> Bool {
-        guard enabled, !option, let context = drag.resize,
-              let before = catalog.monitor(context.monitor), before.effective == context.display.layout,
-              let next = SplitResize.adjusted(context.display.layout, area: context.display.visible,
-                                              zone: context.placement.zone, initial: context.carriedBaseline ?? drag.window.frame,
-                                              released: released, enabled: enabled, option: option) else { return false }
+        func skip(_ reason: String) -> Bool {
+            log.write("resize skipped ticket=\(drag.ticket) window=\(drag.window.identity.number): \(reason)")
+            return false
+        }
+        guard enabled, !option else { return skip(option ? "Option held" : "snapping disabled") }
+        guard let context = drag.resize else { return skip("no snapped edge changed") }
+        guard let before = catalog.monitor(context.monitor), before.effective == context.display.layout else {
+            return skip("source layout changed")
+        }
+        guard let next = SplitResize.adjusted(context.display.layout, area: context.display.visible,
+                                              zone: context.placement.zone, initial: context.carried?.baseline ?? drag.window.frame,
+                                              released: drag.boundaryFrame ?? released, enabled: enabled, option: option) else {
+            return skip("no movable boundary or minimum size reached")
+        }
         let windows = WindowServer.windows()
-        guard windows.contains(where: { $0.identity == drag.window.identity && $0.frame == released }),
-              catalog.change(context.monitor, { $0.adjust(next) }) else { return false }
+        guard windows.contains(where: { $0.identity == drag.window.identity && $0.frame == released }) else {
+            return skip("window frame changed after settlement")
+        }
+        guard catalog.change(context.monitor, { $0.adjust(next) }) else { return skip("layout could not be saved") }
         pendingSnaps.removeValue(forKey: drag.window.identity)
         enqueueRefits(before: context.display, after: next, windows: windows,
                       resizing: drag.window, resized: context.placement, releaseTime: releaseTime)
@@ -509,14 +708,17 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
     }
 
     private func continueRefits(onScreen: [DesktopWindow]? = nil) {
-        guard canSnap, !refitBusy, drag == nil, settlingRelease == nil, !refits.jobs.isEmpty,
+        guard canSnap, !refitBusy, swapTicket == nil, drag == nil, settlingRelease == nil, !refits.jobs.isEmpty,
               NSEvent.pressedMouseButtons & 1 == 0 else { return }
         defer { logFinishedRefits() }
         let windows = onScreen ?? WindowServer.allOnScreenWindows()
         for (job, frame) in refits.published(onScreen: windows, now: now) {
             recordRefit(job, actual: frame, app: bundleID(for: job.window))
         }
-        while let next = refits.next(onScreen: windows) {
+        let log = self.log
+        while let next = refits.next(onScreen: windows, onStale: { job, observed in
+            log.write("refit dropped stale window=\(job.window.number) expected=\(describe(job.expected)) observed=\(observed.map(describe) ?? "unavailable")")
+        }) {
             switch next {
             case let .ambiguous(jobs):
                 log.write("refit skipped: incomplete group or different targets, windows=\(jobs.map { $0.window.number })")
@@ -583,14 +785,14 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
         continueRefits(onScreen: windows)
     }
 
-    private func recordRefit(_ job: WindowRefit, actual: CGRect, app: String) {
+    private func recordRefit(_ job: WindowRefit, actual: CGRect, app: String, countForBatch: Bool = true) {
         guard !manualWindows.contains(job.window) else { return }
         pendingSnaps.removeValue(forKey: job.window)
         placements.removeAll { $0.window == job.window }
         placements.append(Placement(window: job.window, bundleID: app, originalSize: job.originalSize,
                                     identity: job.monitor, zone: job.zone, actual: actual))
         if placements.count > 100 { placements.removeFirst() }
-        refitTimings.complete(job.window, at: now)
+        if countForBatch { refitTimings.complete(job.window, at: now) }
     }
 
     private func failed(_ error: Error, app: String = "unknown") {
@@ -604,6 +806,10 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
     @discardableResult
     private func cancelDrag() -> (ticket: UInt64, writing: Set<DesktopWindow.Identity>) {
         let press = cancellation.advance()
+        swapTicket = nil
+        if let drag, drag.travelled, !drag.press.candidates.isEmpty {
+            log.write("resize skipped ticket=\(drag.ticket): gesture cancelled")
+        }
         if let drag, let frame = drag.latest, frame != drag.window.frame { markManual(drag.window.identity) }
         drag = nil
         if let settlingRelease { _ = interruptedResize(settlingRelease, windows: WindowServer.windows()) }
@@ -627,13 +833,13 @@ private let displayCallback: CGDisplayReconfigurationCallBack = { id, flags, con
             overlay.hide()
             return
         }
-        if drag.motion.didResize, let resize = drag.resize, let frame = drag.latest {
+        if drag.motion.didResize, let resize = drag.resize, let frame = drag.boundaryFrame {
             var preview = resize.display
             preview.layout = SplitResize.adjusted(resize.display.layout, area: resize.display.visible,
-                                                  zone: resize.placement.zone, initial: resize.carriedBaseline ?? drag.window.frame,
+                                                  zone: resize.placement.zone, initial: resize.carried?.baseline ?? drag.window.frame,
                                                   released: frame, enabled: true, option: false) ?? preview.layout
             overlay.show(preview, point: point)
-        } else if drag.motion.isMove, let display = display(at: point) {
+        } else if drag.motion.isMove, drag.latest != nil, let display = display(at: point) {
             overlay.show(display, point: point)
         } else {
             overlay.hide()

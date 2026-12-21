@@ -24,6 +24,13 @@ public struct WindowRefit: Equatable, Sendable {
 }
 
 public enum SplitResize {
+    public enum ReleaseAction: Equatable { case ignore, applyCarriedResize, resize, ordinary }
+
+    public static func releaseAction(travelled: Bool, resized: Bool, carriesResize: Bool) -> ReleaseAction {
+        if !travelled { return carriesResize ? .applyCarriedResize : .ignore }
+        return resized ? .resize : .ordinary
+    }
+
     public enum InterruptedRelease: Equatable {
         case carry(CGRect)
         case manual
@@ -225,10 +232,14 @@ public struct OutstandingRefits {
         visibility.removeAll()
     }
 
-    public mutating func next(onScreen: [DesktopWindow]) -> Next? {
+    public mutating func next(onScreen: [DesktopWindow],
+                              onStale: (WindowRefit, CGRect?) -> Void = { _, _ in }) -> Next? {
         let current = Dictionary(uniqueKeysWithValues: onScreen.map { ($0.identity, $0.frame) })
         let stale = jobs.filter { current[$0.window] != $0.expected }
-        stale.forEach { remove($0.window) }
+        for job in stale {
+            onStale(job, current[job.window])
+            remove(job.window)
+        }
         guard let first = jobs.first else { return nil }
         let matching = jobs.filter { $0.window.pid == first.window.pid && $0.expected == first.expected }
         let group = RefitGroup(jobs: matching)

@@ -574,7 +574,7 @@ checks.run("M0 AX matching uses the current frame and rejects baseline-only cand
 }
 
 checks.run("M0 drop settlement ignores a lagging first sample") {
-    let settling = DropFrameSettlement(releasedAt: 0)
+    let settling = DropFrameSettlement<CGRect>(releasedAt: 0)
     guard case let .waiting(afterBaseline) = settling.observing(initialWindowFrame, at: 0),
           case let .waiting(afterMove) = afterBaseline.observing(droppedWindowFrame, at: 0.02),
           case let .settled(frame) = afterMove.observing(droppedWindowFrame, at: 0.04) else {
@@ -585,7 +585,7 @@ checks.run("M0 drop settlement ignores a lagging first sample") {
 }
 
 checks.run("M0 drop settlement expires when the frames keep changing") {
-    var settling = DropFrameSettlement(releasedAt: 0)
+    var settling = DropFrameSettlement<CGRect>(releasedAt: 0)
     for sample in 0...10 {
         let time = Double(sample) / 50
         let frame = droppedWindowFrame.offsetBy(dx: CGFloat(sample), dy: 0)
@@ -1598,6 +1598,445 @@ checks.run("Refit timing spans the release through the last observed window") {
     try expect(done.count == 1 && done.first?.completed == 2 && done.first?.requested == 2 && done.first?.elapsed == 0.75,
                "uses the last refit time, not the later accounting poll")
     try expect(timings.settled(pending: [], now: 12).isEmpty, "reports once")
+}
+
+struct SwapFixture {
+    let source: SwapOnSnap.Zone
+    let destination: SwapOnSnap.Zone
+    let dragged: DesktopWindow.Identity
+
+    init(separateMonitors: Bool = false) {
+        let monitor = DisplayIdentity(uuid: "test-display", vendor: 0, product: 0, serial: 0,
+                                      name: "Test", width: 1600, height: 900)
+        let other = DisplayIdentity(uuid: "test-other", vendor: 0, product: 0, serial: 0,
+                                    name: "Other test", width: 800, height: 900)
+        source = SwapOnSnap.Zone(id: UUID(), monitor: monitor, frame: CGRect(x: 0, y: 0, width: 800, height: 900))
+        destination = SwapOnSnap.Zone(id: UUID(), monitor: separateMonitors ? other : monitor,
+                                      frame: CGRect(x: separateMonitors ? -800 : 800, y: 0, width: 800, height: 900))
+        dragged = desktopWindow(100, pid: 55).identity
+    }
+
+    func plan(_ windows: [DesktopWindow], recorded: [DesktopWindow.Identity: SnappedFrame] = [:],
+              manual: Set<DesktopWindow.Identity> = [], previouslySnapped: Bool = true, sameZone: Bool = false,
+              isReturn: Bool = false, enabled: Bool = true, option: Bool = false) -> SwapOnSnap.Plan {
+        let from = isReturn ? destination : source
+        let to = sameZone || isReturn ? source : destination
+        let zones = [source, destination].filter { $0.monitor == to.monitor }.flatMap {
+            Layout(zoneID: $0.id).frames(in: $0.frame)
+        }
+        return SwapOnSnap.plan(dragged: dragged, from: previouslySnapped ? from : nil, to: to,
+                               destinationZones: zones, frontToBack: windows, recorded: recorded, manual: manual,
+                               ownPID: 99, enabled: enabled, option: option)
+    }
+}
+
+func occupantGroup(_ plan: SwapOnSnap.Plan) throws -> RefitGroup {
+    guard case let .displace(group) = plan else { throw CheckFailure(description: "expected a swap occupant group") }
+    return group
+}
+
+checks.run("Swap moves the occupant to the dragged window's source zone") {
+    let fixture = SwapFixture()
+    let occupant = desktopWindow(101, frame: fixture.destination.frame)
+    let group = try occupantGroup(fixture.plan([occupant]))
+    try expect(group.identities == [occupant.identity] && group.expected == fixture.destination.frame
+               && group.target == fixture.source.frame && group.jobs[0].zone == fixture.source.id,
+               "move the occupant first and record its new zone")
+}
+
+checks.run("Swap targets the source monitor across displays") {
+    let fixture = SwapFixture(separateMonitors: true)
+    let occupant = desktopWindow(101, frame: fixture.destination.frame)
+    let group = try occupantGroup(fixture.plan([occupant]))
+    try expect(group.jobs[0].monitor == fixture.source.monitor && group.jobs[0].monitor != fixture.destination.monitor
+               && group.target == fixture.source.frame, "destination occupant is recorded on the source display")
+}
+
+checks.run("Swap separates same-app windows before snapping the dragged one") {
+    let fixture = SwapFixture()
+    let occupant = desktopWindow(101, pid: fixture.dragged.pid, frame: fixture.destination.frame)
+    let drag = DesktopWindow(identity: fixture.dragged, layer: 0, frame: occupant.frame.offsetBy(dx: -20, dy: 0))
+    let group = try occupantGroup(fixture.plan([drag, occupant]))
+    try expect(group.matches(onScreen: [drag, occupant]), "the occupant can be matched alone at the start")
+    let coincident = DesktopWindow(identity: fixture.dragged, layer: 0, frame: occupant.frame)
+    try expect(try occupantGroup(fixture.plan([coincident, occupant])).identities == [occupant.identity],
+               "the dragged window is never submitted as an occupant")
+    try expect(!group.matches(onScreen: [coincident, occupant]) && group.matches(onScreen: [occupant]),
+               "a coincident dragged window must be verified and excluded from both matching inputs")
+}
+
+checks.run("Swap moves a whole indistinguishable group only when all peers qualify") {
+    let fixture = SwapFixture()
+    let top = desktopWindow(101, frame: fixture.destination.frame)
+    let peer = desktopWindow(102, frame: top.frame)
+    let group = try occupantGroup(fixture.plan([top, peer]))
+    try expect(group.identities == [top.identity, peer.identity] && group.matches(onScreen: [top, peer])
+               && !group.canWrite(eligibility: [true, false]) && group.canWrite(eligibility: [true, true]),
+               "require the exact group and eligibility for every member")
+    try expect(fixture.plan([top, peer], manual: [peer.identity]) == .blocked,
+               "one unsafe peer blocks moving the whole group")
+}
+
+checks.run("Swap takes only the frontmost snapped normal window in a stack") {
+    let fixture = SwapFixture()
+    let area = fixture.destination.frame
+    let overlay = desktopWindow(101, pid: 70, layer: 2, frame: area)
+    let own = desktopWindow(102, pid: 99, frame: area)
+    let manual = desktopWindow(103, pid: 71, frame: area)
+    let front = desktopWindow(104, pid: 72, frame: area)
+    let back = desktopWindow(105, pid: 73, frame: area)
+    let group = try occupantGroup(fixture.plan([overlay, own, manual, front, back], manual: [manual.identity]))
+    try expect(group.identities == [front.identity], "leave the lower occupant from another app in place")
+}
+
+checks.run("Swap recognizes a size-limited occupant and preserves its original size") {
+    let fixture = SwapFixture()
+    let area = fixture.destination.frame
+    let larger = CGRect(origin: area.origin, size: CGSize(width: area.width + 50, height: area.height))
+    let occupant = desktopWindow(101, frame: larger)
+    let oldSize = CGSize(width: 613, height: 724)
+    let record = SnappedFrame(zone: fixture.destination.id, frame: larger, originalSize: oldSize)
+    try expect(fixture.plan([occupant]) == .snapOnly, "a different frame without a current record does not count")
+    let group = try occupantGroup(fixture.plan([occupant], recorded: [occupant.identity: record]))
+    try expect(group.expected == larger && group.jobs[0].originalSize == oldSize,
+               "use the recorded frame and retain the pre-snap size")
+}
+
+checks.run("Swap leaves occupants in place for free and manually placed dragged windows") {
+    let fixture = SwapFixture()
+    let occupant = desktopWindow(101, frame: fixture.destination.frame)
+    try expect(fixture.plan([occupant], previouslySnapped: false) == .snapOnly
+               && fixture.plan([occupant], manual: [fixture.dragged]) == .snapOnly,
+               "only a known snapped source can initiate a swap")
+}
+
+checks.run("Swap keeps the existing behavior when dropped back into the same zone") {
+    let fixture = SwapFixture()
+    try expect(fixture.plan([desktopWindow(101, frame: fixture.source.frame)], sameZone: true) == .snapOnly,
+               "do not displace occupants of the same zone")
+}
+
+checks.run("Swap stays disabled with Option or when snapping is off") {
+    let fixture = SwapFixture()
+    let occupant = desktopWindow(101, frame: fixture.destination.frame)
+    try expect(fixture.plan([occupant], option: true) == .none && fixture.plan([occupant], enabled: false) == .none,
+               "neither window moves while snapping is disabled")
+}
+
+checks.run("A failed occupant move still permits the dragged window to snap") {
+    let completion = SwapOnSnap.completion(moved: 0, requested: 1, canContinue: true)
+    try expect(completion == .incomplete && completion.shouldSnapDragged, "do not make the snap depend on the occupant result")
+}
+
+checks.run("A superseded swap ticket cancels the dragged snap even after an occupant move") {
+    let sequence = DragSequence()
+    let ticket = sequence.generation
+    let completion = SwapOnSnap.completion(moved: 1, requested: 1, canContinue: sequence.advanced().includes(ticket))
+    try expect(completion == .cancelled && !completion.shouldSnapDragged, "do not enqueue another write after cancellation")
+}
+
+checks.run("A return drag swaps the same occupant back to its former zone") {
+    let fixture = SwapFixture(separateMonitors: true)
+    let occupant = desktopWindow(101, frame: fixture.destination.frame)
+    let first = try occupantGroup(fixture.plan([occupant]))
+    let moved = desktopWindow(101, frame: first.target)
+    let record = SnappedFrame(zone: first.jobs[0].zone, frame: first.target, originalSize: first.jobs[0].originalSize)
+    let back = try occupantGroup(fixture.plan([moved], recorded: [moved.identity: record], isReturn: true))
+    try expect(back.identities == first.identities && back.target == fixture.destination.frame
+               && back.jobs[0].originalSize == first.jobs[0].originalSize, "reverse the placements without changing original size")
+}
+
+checks.run("Swap raises only when another normal window covers the landed occupant") {
+    let fixture = SwapFixture()
+    let zone = fixture.source.frame
+    let landed = desktopWindow(101, frame: zone)
+    let dragged = DesktopWindow(identity: fixture.dragged, layer: 0, frame: zone)
+    let panel = desktopWindow(102, layer: 2, frame: zone)
+    let overlapping = desktopWindow(103, frame: zone.offsetBy(dx: 20, dy: 10))
+    try expect(!SwapOnSnap.shouldRaise(window: landed.identity, expected: zone, in: zone, excluding: fixture.dragged,
+                                      frontToBack: [dragged, panel, landed, overlapping]), "ignore the dragged window and panel")
+    try expect(SwapOnSnap.shouldRaise(window: landed.identity, expected: zone, in: zone, excluding: fixture.dragged,
+                                     frontToBack: [dragged, overlapping, landed]), "raise only a covered occupant")
+}
+
+checks.run("Stale refits report the expected and observed frame without rescheduling") {
+    let fixture = SwapFixture()
+    let occupant = desktopWindow(101, frame: fixture.destination.frame)
+    let group = try occupantGroup(fixture.plan([occupant]))
+    var queue = OutstandingRefits()
+    let observed = occupant.frame.offsetBy(dx: 0, dy: 1)
+    for frame in [observed, nil] as [CGRect?] {
+        queue.enqueue(group.jobs)
+        var reports: [(CGRect, CGRect?)] = []
+        let next = queue.next(onScreen: frame.map { [desktopWindow(101, frame: $0)] } ?? []) { job, actual in
+            reports.append((job.expected, actual))
+        }
+        try expect(next == nil && queue.jobs.isEmpty && reports.count == 1, "still drop the stale job exactly once")
+        try expect(reports[0].0 == occupant.frame && reports[0].1 == frame, "report the stale input, including disappearance")
+    }
+}
+
+let edgeFixture = CGRect(x: 200, y: 300, width: 500, height: 400)
+let edgeWindow = desktopWindow(170, frame: edgeFixture)
+
+checks.run("Resize chooses the changing edge from outside all four sides") {
+    let f = edgeFixture
+    let cases: [(CGPoint, CGRect, CGRect)] = [
+        (CGPoint(x: 197, y: 500), CGRect(x: 175, y: 300, width: 525, height: 400), f.offsetBy(dx: -500, dy: 0)),
+        (CGPoint(x: 703, y: 500), CGRect(x: 200, y: 300, width: 525, height: 400), f.offsetBy(dx: 500, dy: 0)),
+        (CGPoint(x: 450, y: 297), CGRect(x: 200, y: 275, width: 500, height: 425), f.offsetBy(dx: 0, dy: -400)),
+        (CGPoint(x: 450, y: 703), CGRect(x: 200, y: 300, width: 500, height: 425), f.offsetBy(dx: 0, dy: 400)),
+    ]
+    for (point, frame, adjacent) in cases {
+        let neighbor = desktopWindow(171, frame: adjacent)
+        let press = ResizePress(point: point, hit: neighbor, candidates: [neighbor, edgeWindow])
+        let resized = desktopWindow(170, frame: frame)
+        let result = press.observation(in: [neighbor, resized], pointer: CGPoint(x: point.x + (frame.minX + frame.maxX - f.minX - f.maxX), y: point.y + (frame.minY + frame.maxY - f.minY - f.maxY)), travelled: true)
+        try expect(result?.window == edgeWindow && result?.kind == .resize && result?.boundaryFrame == frame,
+                   "the unchanged neighbor can never win over the resized window")
+    }
+}
+
+checks.run("Resize works from outside with an empty adjacent zone") {
+    let press = ResizePress(point: CGPoint(x: 703, y: 500), hit: nil, candidates: [edgeWindow])
+    let resized = desktopWindow(170, frame: CGRect(x: 200, y: 300, width: 508, height: 400))
+    try expect(press.observation(in: [resized], pointer: CGPoint(x: 711, y: 500), travelled: true)?.window == edgeWindow,
+               "an outside press does not need any hit window")
+}
+
+checks.run("Resize at an outside corner observes both pressed edges") {
+    let press = ResizePress(point: CGPoint(x: 703, y: 703), hit: nil, candidates: [edgeWindow])
+    let expanded = CGRect(x: 200, y: 300, width: 530, height: 430)
+    let result = press.observation(in: [desktopWindow(170, frame: expanded)], pointer: CGPoint(x: 733, y: 733), travelled: true)
+    try expect(result?.kind == .resize && result?.boundaryFrame == expanded, "allow both axes at the corner")
+}
+
+checks.run("Resize ignores unchanged neighbors and unpressed edges") {
+    let neighbor = desktopWindow(171, frame: edgeFixture.offsetBy(dx: 500, dy: 0))
+    let press = ResizePress(point: CGPoint(x: 703, y: 500), hit: neighbor, candidates: [neighbor, edgeWindow])
+    try expect(press.observation(in: [neighbor, edgeWindow], pointer: CGPoint(x: 713, y: 500), travelled: true) == nil, "proximity alone cannot adjust zones")
+    let otherEdge = desktopWindow(170, frame: CGRect(x: 190, y: 300, width: 510, height: 400))
+    try expect(press.observation(in: [neighbor, otherEdge], pointer: CGPoint(x: 713, y: 500), travelled: true) == nil, "the left edge was not pressed")
+}
+
+checks.run("An ordinary move keeps the hit window as the snap and swap source") {
+    let neighbor = desktopWindow(171, frame: edgeFixture.offsetBy(dx: 500, dy: 0))
+    let press = ResizePress(point: CGPoint(x: 703, y: 500), hit: neighbor, candidates: [edgeWindow, neighbor])
+    let moved = desktopWindow(171, frame: neighbor.frame.offsetBy(dx: 60, dy: 20))
+    let resized = desktopWindow(170, frame: CGRect(x: 200, y: 300, width: 508, height: 400))
+    let observation = press.observation(in: [moved, resized], pointer: CGPoint(x: 763, y: 520), travelled: true)
+    try expect(observation?.kind == .move && observation?.window == neighbor, "only the moved hit window owns the snap")
+    try expect(press.observation(in: [neighbor, resized], pointer: CGPoint(x: 711, y: 500), travelled: true, lockedToHit: true) == nil,
+               "edge candidates stay discarded after a move is observed")
+}
+
+checks.run("Resize observes a changing window across stacked frames") {
+    let front = desktopWindow(171, frame: edgeFixture)
+    let press = ResizePress(point: CGPoint(x: 700, y: 500), hit: front, candidates: [front, edgeWindow])
+    let resized = desktopWindow(170, frame: CGRect(x: 200, y: 300, width: 520, height: 400))
+    try expect(press.observation(in: [front, resized], pointer: CGPoint(x: 720, y: 500), travelled: true)?.window == edgeWindow,
+               "a visually higher window is irrelevant if its frame stays still")
+}
+
+checks.run("A click with transient top and bottom changes has no drag intent") {
+    let point = CGPoint(x: 450, y: 300)
+    let press = ResizePress(point: point, hit: edgeWindow, candidates: [edgeWindow])
+    let jitter = desktopWindow(170, frame: edgeFixture.insetBy(dx: 0, dy: -1))
+    try expect(!press.travelled(to: point) && press.observation(in: [jitter], pointer: point, travelled: false) == nil,
+               "a 2 pt transient frame change on a click cannot resize or make a window manual")
+}
+
+checks.run("Resize accepts a real one-point drag and ignores incidental changes on another axis") {
+    let point = CGPoint(x: 699, y: 500)
+    let press = ResizePress(point: point, hit: edgeWindow, candidates: [edgeWindow])
+    let resized = desktopWindow(170, frame: CGRect(x: 200, y: 299, width: 501, height: 402))
+    let travelled = press.travelled(to: CGPoint(x: 700, y: 500))
+    let result = press.observation(in: [resized], pointer: CGPoint(x: 700, y: 500), travelled: travelled)
+    try expect(result?.kind == .resize && result?.boundaryFrame == CGRect(x: 200, y: 300, width: 501, height: 400),
+               "pointer travel allows a one-point change on the pressed edge only")
+}
+
+checks.run("Option prevents a recognized outside-edge resize from changing a zone") {
+    let layout = try LayoutPreset.two.makeLayout()
+    let area = CGRect(x: 200, y: 300, width: 1000, height: 400)
+    let zone = layout.frames(in: area)[0]
+    let press = ResizePress(point: CGPoint(x: 703, y: 500), hit: nil, candidates: [edgeWindow])
+    let resized = desktopWindow(170, frame: CGRect(x: 200, y: 300, width: 510, height: 400))
+    guard let frame = press.observation(in: [resized], pointer: CGPoint(x: 713, y: 500), travelled: true)?.boundaryFrame else {
+        throw CheckFailure(description: "expected a resize observation")
+    }
+    try expect(SplitResize.adjusted(layout, area: area, zone: zone.id, initial: edgeFixture, released: frame,
+                                    enabled: true, option: false) != nil, "the gesture can change this boundary")
+    try expect(SplitResize.adjusted(layout, area: area, zone: zone.id, initial: edgeFixture, released: frame,
+                                    enabled: true, option: true) == nil, "Option keeps the layout intact")
+}
+
+checks.run("A disappearing resize candidate cannot win settlement") {
+    let press = ResizePress(point: CGPoint(x: 703, y: 500), hit: nil, candidates: [edgeWindow])
+    let resized = desktopWindow(170, frame: CGRect(x: 200, y: 300, width: 510, height: 400))
+    let first = press.observation(in: [resized], pointer: CGPoint(x: 713, y: 500), travelled: true)
+    let settlement = DropFrameSettlement<ResizePress.Observation>(releasedAt: 0)
+    guard case let .waiting(pending) = settlement.observing(first, at: 0.02),
+          case .waiting = pending.observing(press.observation(in: [], pointer: CGPoint(x: 713, y: 500), travelled: true), at: 0.04) else {
+        throw CheckFailure(description: "a lost candidate must not settle using its last known frame")
+    }
+}
+
+checks.run("An outside-edge re-grab can carry an earlier real resize") {
+    let first = ResizePress(point: CGPoint(x: 703, y: 500), hit: nil, candidates: [edgeWindow])
+    let intermediate = desktopWindow(170, frame: CGRect(x: 200, y: 300, width: 520, height: 400))
+    guard let observed = first.observation(in: [intermediate], pointer: CGPoint(x: 723, y: 500), travelled: true) else {
+        throw CheckFailure(description: "expected a real resize at re-grab")
+    }
+    let next = ResizePress(point: CGPoint(x: 723, y: 500), hit: nil, candidates: [intermediate])
+    let carried = SplitResize.interruptedRelease(start: edgeFixture, latest: observed.frame,
+                                                  resized: observed.kind == .resize, committedZone: edgeFixture,
+                                                  regrabbed: next.candidates.contains { $0.identity == observed.window.identity },
+                                                  enabled: true, option: false)
+    try expect(carried == .carry(edgeFixture), "retain the committed boundary even when the next press hits no window")
+}
+
+checks.run("Swap preflights dragged eligibility before displacement and can retry a transient lookup") {
+    let frame = edgeFixture
+    let rejected = SwapOnSnap.preflight(expected: frame, current: frame, eligible: false)
+    try expect(rejected == .rejected && !SwapOnSnap.completion(moved: 0, requested: 1, canContinue: true,
+                                                              preflight: rejected).shouldSnapDragged,
+               "an ineligible dragged window cannot start either write")
+    try expect(SwapOnSnap.preflight(expected: frame, current: frame.offsetBy(dx: 1, dy: 0), eligible: true) == .rejected,
+               "a changed WindowServer frame cannot authorize displacement")
+    let transient = SwapOnSnap.preflight(expected: frame, current: frame, eligible: nil)
+    try expect(transient == .retrySnap && SwapOnSnap.completion(moved: 0, requested: 1, canContinue: true,
+                                                               preflight: transient).shouldSnapDragged,
+               "an unavailable AX preflight can fall back to the ordinary snap without displacement")
+}
+
+checks.run("Cancelled displacement reconciles an acknowledged position write by window identity") {
+    let fixture = SwapFixture(separateMonitors: true)
+    let occupant = desktopWindow(101, frame: fixture.destination.frame.insetBy(dx: -30, dy: 0))
+    let originalSize = CGSize(width: 610, height: 720)
+    let record = SnappedFrame(zone: fixture.destination.id, frame: occupant.frame, originalSize: originalSize)
+    let group = try occupantGroup(fixture.plan([occupant], recorded: [occupant.identity: record]))
+    let partial = CGRect(origin: group.target.origin, size: occupant.frame.size)
+    let stranger = desktopWindow(102, frame: partial)
+    try expect(SwapOnSnap.confirmedPartial(group, frame: partial, completed: [:], onScreen: [stranger]) == nil,
+               "the predicted frame is insufficient without the occupant ID")
+    let moved = desktopWindow(101, frame: partial)
+    let confirmed = SwapOnSnap.confirmedPartial(group, frame: partial, completed: [:], onScreen: [moved, stranger])
+    try expect(confirmed?.0.window == occupant.identity && confirmed?.0.zone == fixture.source.id
+               && confirmed?.0.monitor == fixture.source.monitor && confirmed?.0.originalSize == originalSize
+               && confirmed?.1 == partial, "retain the source zone and original size despite the missing AX read-back")
+    let zone = Layout(zoneID: fixture.source.id).frames(in: group.target)
+    let movedRecord = SnappedFrame(zone: fixture.source.id, frame: partial, originalSize: originalSize)
+    try expect(SplitResize.snapped(window: moved, zones: zone, recorded: movedRecord, excluded: false)?.originalSize
+               == originalSize, "the partial frame can be recognized on the next drag")
+}
+
+checks.run("Resize ranks simultaneous stacked changes by pointer motion and rejects ties") {
+    let front = desktopWindow(171, frame: edgeFixture)
+    let press = ResizePress(point: CGPoint(x: 700, y: 500), hit: front, candidates: [front, edgeWindow])
+    let pointer = CGPoint(x: 733, y: 500)
+    let transient = desktopWindow(171, frame: CGRect(x: 200, y: 300, width: 501, height: 400))
+    let stepped = desktopWindow(170, frame: CGRect(x: 200, y: 300, width: 528, height: 400))
+    try expect(press.observation(in: [transient, stepped], pointer: pointer, travelled: true)?.window == edgeWindow,
+               "a 1 pt change in front loses to a stepped resize close to the actual travel")
+    let alsoStepped = desktopWindow(171, frame: CGRect(x: 200, y: 300, width: 529, height: 400))
+    try expect(press.observation(in: [alsoStepped, stepped], pointer: pointer, travelled: true) == nil,
+               "two similarly plausible edges cannot change the layout")
+    try expect(press.observation(in: [stepped], pointer: CGPoint(x: 680, y: 500), travelled: true) == nil,
+               "an edge moving against the pointer does not qualify")
+}
+
+checks.run("A click on re-grab applies the preceding real resize only") {
+    try expect(SplitResize.releaseAction(travelled: false, resized: false, carriesResize: true) == .applyCarriedResize,
+               "keep the first gesture even when the second is just a click")
+    try expect(SplitResize.releaseAction(travelled: false, resized: true, carriesResize: false) == .ignore,
+               "a standalone click cannot turn a transient frame into a resize")
+}
+
+checks.run("A move after a resize re-grab stays eligible for normal snap and size restore") {
+    try expect(SplitResize.releaseAction(travelled: true, resized: false, carriesResize: true) == .ordinary,
+               "the carried resize must not intercept a normal move")
+    let current = edgeFixture.offsetBy(dx: 60, dy: 40)
+    let motion = DragMotion(initial: edgeFixture).observing(current)
+    let originalSize = CGSize(width: 320, height: 270)
+    let point = CGPoint(x: current.midX, y: current.minY + 10)
+    try expect(DragDecision.release(motion: motion, frame: current, point: point, zone: edgeFixture,
+                                   originalSize: originalSize, enabled: true, option: false)
+               == .snap(target: edgeFixture, originalSize: originalSize), "keep the pre-snap size for the next zone")
+    guard case let .restore(target) = DragDecision.release(motion: motion, frame: current, point: point, zone: nil,
+                                                           originalSize: originalSize, enabled: true, option: false) else {
+        throw CheckFailure(description: "an ordinary move out of all zones should restore")
+    }
+    try expect(target.size == originalSize, "restore the original size after re-grab")
+}
+
+checks.run("A fully verified displaced group may raise one member over a covering window") {
+    let fixture = SwapFixture()
+    let first = desktopWindow(101, frame: fixture.destination.frame)
+    let second = desktopWindow(102, frame: fixture.destination.frame)
+    let group = try occupantGroup(fixture.plan([first, second]))
+    let cover = desktopWindow(103, pid: 61, frame: group.target)
+    let landed = [desktopWindow(101, frame: group.target), desktopWindow(102, frame: group.target)]
+    try expect(SwapOnSnap.shouldRaiseGroup(group, completed: [group.target, group.target], excluding: fixture.dragged,
+                                          frontToBack: [cover] + landed), "a fully observed group can raise a verified member")
+    try expect(!SwapOnSnap.shouldRaiseGroup(group, completed: [group.target, group.target], excluding: fixture.dragged,
+                                           frontToBack: [cover, landed[0]]), "do not raise if a member is missing")
+    try expect(!SwapOnSnap.shouldRaiseGroup(group, completed: [group.target, group.target], excluding: fixture.dragged,
+                                           frontToBack: landed + [cover]), "no raise is needed when the group is already visible")
+}
+
+checks.run("Resize accepts one edge that is ahead of the pointer sample") {
+    let press = ResizePress(point: CGPoint(x: 700, y: 500), hit: edgeWindow, candidates: [edgeWindow])
+    let frame = CGRect(x: 200, y: 300, width: 525, height: 400)
+    let observed = press.observation(in: [desktopWindow(170, frame: frame)],
+                                     pointer: CGPoint(x: 708, y: 500), travelled: true)
+    try expect(observed?.boundaryFrame == frame, "a 25 pt edge leads an 8 pt pointer sample")
+}
+
+checks.run("A corner keeps both edges when one axis lags or has zero or opposite 1 pt travel") {
+    let press = ResizePress(point: CGPoint(x: 700, y: 700), hit: edgeWindow, candidates: [edgeWindow])
+    let frame = CGRect(x: 200, y: 300, width: 525, height: 430)
+    let resized = desktopWindow(170, frame: frame)
+    for y in [708, 700, 699] {
+        let observed = press.observation(in: [resized], pointer: CGPoint(x: 708, y: y), travelled: true)
+        try expect(observed?.boundaryFrame == frame, "keep both edges even when pointer y=\(y)")
+    }
+}
+
+checks.run("Stacked resize still chooses the trailing pointer's real window over 1 pt jitter") {
+    let front = desktopWindow(171, frame: edgeFixture)
+    let press = ResizePress(point: CGPoint(x: 700, y: 500), hit: front, candidates: [front, edgeWindow])
+    let jitter = desktopWindow(171, frame: CGRect(x: 200, y: 300, width: 501, height: 400))
+    let resized = desktopWindow(170, frame: CGRect(x: 200, y: 300, width: 525, height: 400))
+    let chosen = press.observation(in: [jitter, resized], pointer: CGPoint(x: 708, y: 500), travelled: true)
+    try expect(chosen?.window == edgeWindow, "the 1 pt foreground change does not beat the real resize")
+}
+
+checks.run("A real resize returning to the press point differs from a click with jitter") {
+    let point = CGPoint(x: 450, y: 300)
+    let press = ResizePress(point: point, hit: edgeWindow, candidates: [edgeWindow])
+    let resized = desktopWindow(170, frame: CGRect(x: 200, y: 275, width: 500, height: 425))
+    let jitter = desktopWindow(170, frame: edgeFixture.insetBy(dx: 0, dy: -1))
+    let returned = press.isDrag(releasedAt: point, observedTravel: true)
+    try expect(press.observation(in: [resized], pointer: point, travelled: returned)?.kind == .resize,
+               "real observed travel can return to the press point")
+    try expect(press.observation(in: [edgeWindow], pointer: point, travelled: returned) == nil,
+               "returning both pointer and frame to the start remains a no-op")
+    try expect(!press.isDrag(releasedAt: point, observedTravel: false), "no travel still means no drag")
+    for offset in [1, 2] {
+        let noisyRelease = CGPoint(x: 450, y: 300 - offset)
+        try expect(!press.isDrag(releasedAt: noisyRelease, observedTravel: false), "release jitter does not establish a drag")
+        try expect(press.observation(in: [jitter], pointer: noisyRelease, travelled: true) == nil,
+                   "symmetric frame jitter is also ignored if a dragged event was delivered")
+    }
+}
+
+checks.run("Swap preflight is capped at 150 ms and cannot extend the operation deadline") {
+    try expect(SwapOnSnap.preflightAllowance(remaining: 1) == 0.15, "a fresh swap has a short independent allowance")
+    try expect(SwapOnSnap.preflightAllowance(remaining: 0.08) == 0.08, "the main deadline still limits the allowance")
+    try expect(SwapOnSnap.preflightAllowance(remaining: -0.01) == 0, "nothing remains after the deadline")
+    try expect(SwapOnSnap.completion(moved: 0, requested: 1, canContinue: true, preflight: .retrySnap).shouldSnapDragged,
+               "expiration falls back to snapping the dragged window only")
 }
 
 print("\(checks.passed) passed, \(checks.failed) failed")
