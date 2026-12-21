@@ -140,19 +140,19 @@ public enum AXFrameMatch: Equatable {
     }
 }
 
-public struct DropFrameSettlement: Sendable {
+public struct DropFrameSettlement<Frame: Equatable & Sendable>: Sendable {
     public enum Progress {
         case waiting(DropFrameSettlement)
-        case settled(CGRect)
+        case settled(Frame)
         case expired
     }
 
     public let deadline: TimeInterval
-    private var previous: CGRect?
+    private var previous: Frame?
 
     public init(releasedAt: TimeInterval) { deadline = releasedAt + 0.2 }
 
-    public func observing(_ frame: CGRect?, at time: TimeInterval) -> Progress {
+    public func observing(_ frame: Frame?, at time: TimeInterval) -> Progress {
         guard time <= deadline else { return .expired }
         if let frame, frame == previous { return .settled(frame) }
         var next = self
