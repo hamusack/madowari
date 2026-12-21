@@ -13,8 +13,8 @@ import UniformTypeIdentifiers
 
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let fixtures: [(String, String, CGRect, LayoutPreset)] = [
-        ("lg", "LG ULTRAWIDE", CGRect(x: 0, y: 30, width: 5120, height: 2130), .lg),
-        ("portrait", "DELL（縦向き）", CGRect(x: 0, y: 30, width: 1080, height: 1890), .dell),
+        ("wide", "横長（見本）", CGRect(x: 0, y: 30, width: 5120, height: 2130), .fiveZones),
+        ("portrait", "縦向き（見本）", CGRect(x: 0, y: 30, width: 1080, height: 1890), .twoRows),
     ]
     for (file, title, area, preset) in fixtures {
         let identity = DisplayIdentity(uuid: nil, vendor: 0, product: 0, serial: 0, name: title,
