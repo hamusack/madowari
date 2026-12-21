@@ -1,12 +1,12 @@
 import Foundation
 
 public enum LayoutPreset: Sendable {
-    case lg, dell, two, three, four, six, eight
+    case fiveZones, twoRows, two, three, four, six, eight
 
     public func makeLayout() throws -> Layout {
         switch self {
-        case .lg: return try Self.grid(columnWidths: [0.25, 0.5, 0.25], rowCounts: [1, 2, 2])
-        case .dell: return try Self.grid(columnWidths: [1], rowCounts: [2])
+        case .fiveZones: return try Self.grid(columnWidths: [0.25, 0.5, 0.25], rowCounts: [1, 2, 2])
+        case .twoRows: return try Self.grid(columnWidths: [1], rowCounts: [2])
         case .two: return try Self.grid(columnWidths: [0.5, 0.5], rowCounts: [1, 1])
         case .three: return try Self.grid(columnWidths: [1.0 / 3, 1.0 / 3, 1.0 / 3], rowCounts: [1, 1, 1])
         case .four: return try Self.grid(columnWidths: [0.5, 0.5], rowCounts: [2, 2])

@@ -63,7 +63,7 @@ struct Display {
             let rawVisible = DisplayCoordinates.ax(fromAppKit: appKitVisibleFrame, primaryHeight: height)
             let visible = DisplayWorkArea.excludingMenuBar(from: rawVisible, on: frame, menuBars: menuBars)
             // Use the desktop orientation even when a rotated display reports an unrotated mode.
-            let preset = DisplayLayout(name: identity.name, width: Int(frame.width), height: Int(frame.height))
+            let preset = DisplayLayout(width: Int(frame.width), height: Int(frame.height))
             guard let layout = defaults[identity] ?? (try? preset.layout()) else { return nil }
             defaults[identity] = layout
             return Display(identity: identity, frame: frame, visible: visible, appKitFrame: appKitFrame,

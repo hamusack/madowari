@@ -46,6 +46,9 @@ The script normally needs exactly one valid Apple Development signing identity.
 
 ## Hard rules
 
+- Defaults and behavior must not depend on a monitor's name, vendor, or model.
+  Use monitor identity only to match a connected monitor to its saved settings.
+  Do not name particular monitors in code or docs.
 - Use public Apple APIs only. No private APIs, `CGEventTap`, network access,
   external libraries, or window titles in files, logs, and diagnostic output.
 - Keep AX window and app operations on the serial Accessibility operation queue.

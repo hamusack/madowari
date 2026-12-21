@@ -39,15 +39,15 @@ struct Checks {
 }
 
 var checks = Checks()
-let lgArea = CGRect(x: 0, y: 0, width: 5120, height: 2160)
-let dellArea = CGRect(x: -1080, y: 0, width: 1080, height: 1920)
+let wideArea = CGRect(x: 0, y: 0, width: 5120, height: 2160)
+let portraitArea = CGRect(x: -1080, y: 0, width: 1080, height: 1920)
 
 for (label, ax, appKit, primaryHeight): (String, CGRect, CGRect, CGFloat) in [
-    ("Closed LG", lgArea, lgArea, 2160),
-    ("Closed DELL", dellArea, dellArea.offsetBy(dx: 0, dy: 240), 2160),
-    ("Open LG", CGRect(x: -836, y: -2160, width: 5120, height: 2160),
+    ("Closed wide display", wideArea, wideArea, 2160),
+    ("Closed portrait display", portraitArea, portraitArea.offsetBy(dx: 0, dy: 240), 2160),
+    ("Open wide display", CGRect(x: -836, y: -2160, width: 5120, height: 2160),
      CGRect(x: -836, y: 982, width: 5120, height: 2160), 982),
-    ("Open DELL", CGRect(x: -1916, y: -2025, width: 1080, height: 1920),
+    ("Open portrait display", CGRect(x: -1916, y: -2025, width: 1080, height: 1920),
      CGRect(x: -1916, y: 1087, width: 1080, height: 1920), 982),
 ] {
     checks.run("\(label) coordinates in both directions") {
@@ -56,7 +56,7 @@ for (label, ax, appKit, primaryHeight): (String, CGRect, CGRect, CGFloat) in [
     }
 }
 
-let lgFrames = [
+let fiveZoneFrames = [
     CGRect(x: 0, y: 0, width: 1280, height: 2160),
     CGRect(x: 1280, y: 0, width: 2560, height: 1080),
     CGRect(x: 1280, y: 1080, width: 2560, height: 1080),
@@ -64,13 +64,13 @@ let lgFrames = [
     CGRect(x: 3840, y: 1080, width: 1280, height: 1080),
 ]
 
-checks.run("LG default on the full area") {
-    let layout = try LayoutPreset.lg.makeLayout()
-    try expect(layout.frames(in: lgArea).map(\.rect) == lgFrames, "LG frames")
+checks.run("Wide display default on the full area") {
+    let layout = try LayoutPreset.fiveZones.makeLayout()
+    try expect(layout.frames(in: wideArea).map(\.rect) == fiveZoneFrames, "Wide display frames")
 }
 
-checks.run("LG default with a 25-point menu-bar inset") {
-    let layout = try LayoutPreset.lg.makeLayout()
+checks.run("Wide display default with a 25-point menu-bar inset") {
+    let layout = try LayoutPreset.fiveZones.makeLayout()
     let area = CGRect(x: 0, y: 25, width: 5120, height: 2135)
     let expected = [
         CGRect(x: 0, y: 25, width: 1280, height: 2135),
@@ -82,13 +82,13 @@ checks.run("LG default with a 25-point menu-bar inset") {
     try expect(layout.frames(in: area).map(\.rect) == expected, "inset frames")
 }
 
-checks.run("DELL default at negative x") {
-    let layout = try LayoutPreset.dell.makeLayout()
+checks.run("Portrait display default at negative x") {
+    let layout = try LayoutPreset.twoRows.makeLayout()
     let expected = [
         CGRect(x: -1080, y: 0, width: 1080, height: 960),
         CGRect(x: -1080, y: 960, width: 1080, height: 960),
     ]
-    try expect(layout.frames(in: dellArea).map(\.rect) == expected, "DELL frames")
+    try expect(layout.frames(in: portraitArea).map(\.rect) == expected, "Portrait display frames")
 }
 
 checks.run("Uneven nested splits tile an odd area exactly") {
@@ -110,19 +110,19 @@ checks.run("Uneven nested splits tile an odd area exactly") {
 }
 
 checks.run("Hit testing assigns shared edges to the right or lower zone") {
-    let layout = try LayoutPreset.lg.makeLayout()
-    let zones = layout.frames(in: lgArea)
-    try expect(layout.zone(at: CGPoint(x: 0, y: 0), in: lgArea) == zones[0].id, "top left")
-    try expect(layout.zone(at: CGPoint(x: 1280, y: 0), in: lgArea) == zones[1].id, "column edge")
-    try expect(layout.zone(at: CGPoint(x: 1280, y: 1080), in: lgArea) == zones[2].id, "intersection")
-    try expect(layout.zone(at: CGPoint(x: 3840, y: 1080), in: lgArea) == zones[4].id, "second intersection")
-    try expect(layout.zone(at: CGPoint(x: 5120, y: 0), in: lgArea) == nil, "right edge")
-    try expect(layout.zone(at: CGPoint(x: 0, y: 2160), in: lgArea) == nil, "bottom edge")
+    let layout = try LayoutPreset.fiveZones.makeLayout()
+    let zones = layout.frames(in: wideArea)
+    try expect(layout.zone(at: CGPoint(x: 0, y: 0), in: wideArea) == zones[0].id, "top left")
+    try expect(layout.zone(at: CGPoint(x: 1280, y: 0), in: wideArea) == zones[1].id, "column edge")
+    try expect(layout.zone(at: CGPoint(x: 1280, y: 1080), in: wideArea) == zones[2].id, "intersection")
+    try expect(layout.zone(at: CGPoint(x: 3840, y: 1080), in: wideArea) == zones[4].id, "second intersection")
+    try expect(layout.zone(at: CGPoint(x: 5120, y: 0), in: wideArea) == nil, "right edge")
+    try expect(layout.zone(at: CGPoint(x: 0, y: 2160), in: wideArea) == nil, "bottom edge")
 }
 
-checks.run("OSC-like preset counts and general factory validation") {
+checks.run("Grid preset counts and general factory validation") {
     for (preset, count): (LayoutPreset, Int) in [(.two, 2), (.three, 3), (.four, 4), (.six, 6), (.eight, 8)] {
-        try expect(try preset.makeLayout().frames(in: lgArea).count == count, "expected \(count) zones")
+        try expect(try preset.makeLayout().frames(in: wideArea).count == count, "expected \(count) zones")
     }
     try expectError(.invalidPreset) { _ = try LayoutPreset.grid(columnWidths: [0.5], rowCounts: [1]) }
 }
@@ -228,7 +228,7 @@ checks.run("Undo and redo preserve snapshots; new edits clear redo") {
 }
 
 checks.run("Codable round trip retains IDs and ratios") {
-    let layout = try LayoutPreset.lg.makeLayout()
+    let layout = try LayoutPreset.fiveZones.makeLayout()
     let encoded = try JSONEncoder().encode(layout)
     try expect(try JSONDecoder().decode(Layout.self, from: encoded) == layout, "round trip")
 }
@@ -280,7 +280,7 @@ checks.run("Point sizes and fixed positions are invariant under integer translat
 
 checks.run("Minimum-size rules allow repairs in either order") {
     let area = CGRect(x: 0, y: 0, width: 900, height: 600)
-    let layout = try LayoutPreset.lg.makeLayout()
+    let layout = try LayoutPreset.fiveZones.makeLayout()
     let zones = layout.frames(in: area)
     let editor = LayoutEditor(area: area)
     let left = zones[0].id
@@ -419,17 +419,30 @@ checks.run("Point sizing sweep preserves exact sizes, tiling and uninvolved fram
     print("  \(combinations) sweep combinations")
 }
 
-checks.run("M0 display presets choose LG, portrait and full layouts") {
-    let layouts: [(DisplayLayout, Int)] = [
-        (.init(name: "LG ULTRAWIDE", width: 5120, height: 2160), 5),
-        (.init(name: "DELL S2421HN", width: 1080, height: 1920), 2),
-        (.init(name: "Built-in", width: 1920, height: 1080), 1),
-    ]
-    for (preset, count) in layouts {
+let defaultLayouts: [(width: Int, height: Int, preset: DisplayLayout, zones: Int)] = [
+    (5120, 2160, .ultrawide, 5),
+    (3440, 1440, .ultrawide, 5),
+    (5120, 1440, .ultrawide, 5),
+    (2880, 1440, .ultrawide, 5),
+    (2879, 1440, .full, 1),
+    (2560, 1440, .full, 1),
+    (1920, 1080, .full, 1),
+    (1080, 1920, .portrait, 2),
+    (1080, 1080, .full, 1),
+    (0, 0, .full, 1),
+    (0, 1080, .full, 1),
+    (1920, 0, .full, 1),
+    (-1, 1080, .full, 1),
+    (1920, -1, .full, 1),
+]
+for (width, height, expected, count) in defaultLayouts {
+    checks.run("Default layout for \(width) × \(height)") {
+        let preset = DisplayLayout(width: width, height: height)
+        try expect(preset == expected, "expected \(expected), got \(preset)")
         let layout = try preset.layout()
-        try expect(layout.frames(in: dellArea).count == count, "zone count for \(preset)")
-        try expect(layout.zone(at: CGPoint(x: -1080, y: 0), in: dellArea) != nil, "visible origin")
-        try expect(layout.zone(at: CGPoint(x: 0, y: 0), in: dellArea) == nil, "outside area")
+        try expect(layout.frames(in: portraitArea).count == count, "zone count for \(preset)")
+        try expect(layout.zone(at: CGPoint(x: -1080, y: 0), in: portraitArea) != nil, "visible origin")
+        try expect(layout.zone(at: CGPoint(x: 0, y: 0), in: portraitArea) == nil, "outside area")
     }
 }
 
@@ -903,15 +916,15 @@ checks.run("Trial: refit corrects the origin after a 360 ms shrink") {
 
 checks.run("Trial: a second edge resize includes the first release interrupted while settling") {
     let layout = try LayoutPreset.two.makeLayout()
-    let zone = layout.frames(in: lgArea)[0]
+    let zone = layout.frames(in: wideArea)[0]
     let firstRelease = CGRect(x: zone.rect.minX, y: zone.rect.minY, width: zone.rect.width - 90, height: zone.rect.height)
     let finalRelease = CGRect(x: zone.rect.minX, y: zone.rect.minY, width: zone.rect.width - 240, height: zone.rect.height)
     let disposition = SplitResize.interruptedRelease(start: zone.rect, latest: firstRelease, resized: true,
                                                       committedZone: zone.rect, regrabbed: true, enabled: true, option: false)
     guard case let .carry(baseline) = disposition else { throw CheckFailure(description: "expected re-grab to carry the first resize") }
-    let adjusted = SplitResize.adjusted(layout, area: lgArea, zone: zone.id, initial: baseline,
+    let adjusted = SplitResize.adjusted(layout, area: wideArea, zone: zone.id, initial: baseline,
                                         released: finalRelease, enabled: true, option: false)
-    try expect(adjusted?.frames(in: lgArea)[0].rect == finalRelease, "the second release commits both edge changes")
+    try expect(adjusted?.frames(in: wideArea)[0].rect == finalRelease, "the second release commits both edge changes")
     try expect(SplitResize.interruptedRelease(start: zone.rect, latest: firstRelease, resized: true,
                                                committedZone: zone.rect, regrabbed: true, enabled: true, option: true) == .manual,
                "Option release stays manual")
@@ -1069,11 +1082,11 @@ checks.run("M0 changing frames respect the round and time budgets") {
     try expect(expired.next(frame: chromeDrop, elapsed: 1) == .stop(.deadline), "no writes at the time limit")
 }
 
-func configMonitor(uuid: String? = "screen-1", name: String = "LG ULTRAWIDE",
+func configMonitor(uuid: String? = "screen-1", name: String = "Wide display",
                    vendor: UInt32 = 1, serial: UInt32 = 42) throws -> MonitorLayouts {
     let identity = DisplayIdentity(uuid: uuid, vendor: vendor, product: 2, serial: serial,
                                    name: name, width: 5120, height: 2160)
-    return MonitorLayouts(identity: identity, initial: NamedLayout(name: "標準", layout: try LayoutPreset.lg.makeLayout()))
+    return MonitorLayouts(identity: identity, initial: NamedLayout(name: "標準", layout: try LayoutPreset.fiveZones.makeLayout()))
 }
 
 func withConfigStore(_ work: (LayoutConfigStore) throws -> Void) throws {
@@ -1088,17 +1101,17 @@ checks.run("Stage A config round trip preserves stable zone IDs and adjusted rat
     try withConfigStore { store in
         var monitor = try configMonitor()
         guard let original = monitor.active?.layout else { throw CheckFailure(description: "missing active layout") }
-        let adjusted = try LayoutEditor(area: lgArea).moveBoundary(original, after: 0, to: 0.28, snapTolerance: 0)
+        let adjusted = try LayoutEditor(area: wideArea).moveBoundary(original, after: 0, to: 0.28, snapTolerance: 0)
         try expect(monitor.adjust(adjusted), "the same zones can have adjusted ratios")
         let config = LayoutConfig(monitors: [monitor])
         try store.save(config)
         let loaded = store.load()
         try expect(loaded.source == .primary && loaded.config == config, "round trip including the adjustment")
         let after = loaded.config.monitors[0].effective
-        try expect(after?.frames(in: lgArea).map(\.id) == original.frames(in: lgArea).map(\.id), "stable zone IDs")
+        try expect(after?.frames(in: wideArea).map(\.id) == original.frames(in: wideArea).map(\.id), "stable zone IDs")
         monitor.resetRatios()
         try expect(monitor.effective == original, "reset uses the saved base")
-        let unrelated = try LayoutPreset.lg.makeLayout()
+        let unrelated = try LayoutPreset.fiveZones.makeLayout()
         try expect(!monitor.adjust(unrelated), "unrelated zone IDs cannot overwrite the adjustment")
         let second = NamedLayout(name: "全面", layout: Layout())
         monitor.layouts.append(second)
@@ -1148,15 +1161,15 @@ checks.run("Stage A newer settings remain byte-for-byte unchanged") {
 }
 
 checks.run("Stage A monitor matching observes UUID, hardware, unique name and ambiguity") {
-    let lg = try configMonitor()
-    let twin = try configMonitor(uuid: "screen-2", name: "LG second")
-    try expect(MonitorMatching.match([lg.identity, twin.identity], to: [twin, lg]) == [0: lg.id, 1: twin.id],
+    let first = try configMonitor()
+    let twin = try configMonitor(uuid: "screen-2", name: "Second display")
+    try expect(MonitorMatching.match([first.identity, twin.identity], to: [twin, first]) == [0: first.id, 1: twin.id],
                "UUIDs beat duplicate hardware serials")
     let changedUUID = try configMonitor(uuid: "reconnected")
-    try expect(MonitorMatching.match([changedUUID.identity], to: [lg]) == [0: lg.id], "unique hardware fallback")
-    let nameOnly = try configMonitor(uuid: nil, name: "LG second", vendor: 9, serial: 0)
-    try expect(MonitorMatching.match([nameOnly.identity], to: [lg, twin]) == [0: twin.id], "unique name and resolution")
-    let sameName = try configMonitor(uuid: "screen-3", name: "LG second")
+    try expect(MonitorMatching.match([changedUUID.identity], to: [first]) == [0: first.id], "unique hardware fallback")
+    let nameOnly = try configMonitor(uuid: nil, name: "Second display", vendor: 9, serial: 0)
+    try expect(MonitorMatching.match([nameOnly.identity], to: [first, twin]) == [0: twin.id], "unique name and resolution")
+    let sameName = try configMonitor(uuid: "screen-3", name: "Second display")
     try expect(MonitorMatching.match([nameOnly.identity], to: [twin, sameName]).isEmpty, "does not select an ambiguous record")
     try expect(MonitorMatching.match([twin.identity, nameOnly.identity], to: [twin, sameName])
                == [0: twin.id, 1: sameName.id], "an exact UUID claims its own record before fallback")
@@ -1174,7 +1187,7 @@ checks.run("Stage A boundary dragging clamps both directions at the minimum size
     let right = editor.moveBoundaryClamped(layout, boundary: boundary, to: 2)
     try expect(left.frames(in: editor.area).map { $0.rect.width } == [240, 760], "clamps to the left minimum")
     try expect(right.frames(in: editor.area).map { $0.rect.width } == [760, 240], "clamps to the right minimum")
-    let rows = try LayoutPreset.dell.makeLayout()
+    let rows = try LayoutPreset.twoRows.makeLayout()
     guard let divider = editor.boundaries(in: rows).first else { throw CheckFailure(description: "missing row boundary") }
     let top = editor.moveBoundaryClamped(rows, boundary: divider, to: 0)
     try expect(top.frames(in: editor.area).map { $0.rect.height } == [160, 340], "clamps to the vertical minimum")
@@ -1182,7 +1195,7 @@ checks.run("Stage A boundary dragging clamps both directions at the minimum size
 
 checks.run("Stage A draft undo treats a whole boundary drag as one operation") {
     let original = try LayoutPreset.two.makeLayout()
-    let editor = LayoutEditor(area: lgArea)
+    let editor = LayoutEditor(area: wideArea)
     var draft = LayoutDraft(original)
     let first = try editor.moveBoundary(original, after: 0, to: 0.42, snapTolerance: 0)
     let last = try editor.moveBoundary(original, after: 0, to: 0.37, snapTolerance: 0)
@@ -1204,43 +1217,43 @@ func changedZones(_ before: Layout, _ after: Layout, area: CGRect) -> [Int] {
     return original.indices.filter { original[$0].rect != changed[original[$0].id] }.map { $0 + 1 }
 }
 
-checks.run("Stage B LG middle column left edge changes zones 1, 2 and 3 only") {
-    let layout = try LayoutPreset.lg.makeLayout()
-    let window = layout.frames(in: lgArea)[1]
+checks.run("Stage B wide display middle column left edge changes zones 1, 2 and 3 only") {
+    let layout = try LayoutPreset.fiveZones.makeLayout()
+    let window = layout.frames(in: wideArea)[1]
     let released = CGRect(x: 1463, y: window.rect.minY, width: window.rect.maxX - 1463, height: window.rect.height)
-    let next = LayoutEditor(area: lgArea).resizeZone(layout, zone: window.id, from: window.rect, to: released)
-    try expect(changedZones(layout, next, area: lgArea) == [1, 2, 3], "only the shared column boundary moves")
-    try expect(next.frames(in: lgArea)[1].rect.minX == 1463, "integer edge lands exactly at 1463")
+    let next = LayoutEditor(area: wideArea).resizeZone(layout, zone: window.id, from: window.rect, to: released)
+    try expect(changedZones(layout, next, area: wideArea) == [1, 2, 3], "only the shared column boundary moves")
+    try expect(next.frames(in: wideArea)[1].rect.minX == 1463, "integer edge lands exactly at 1463")
 }
 
-checks.run("Stage B LG row boundary affects only zones 2 and 3, and a corner can move two boundaries") {
-    let layout = try LayoutPreset.lg.makeLayout()
-    let window = layout.frames(in: lgArea)[1]
-    let editor = LayoutEditor(area: lgArea)
+checks.run("Stage B wide display row boundary affects only zones 2 and 3, and a corner can move two boundaries") {
+    let layout = try LayoutPreset.fiveZones.makeLayout()
+    let window = layout.frames(in: wideArea)[1]
+    let editor = LayoutEditor(area: wideArea)
     var released = window.rect
     released.size.height = 913
     let row = editor.resizeZone(layout, zone: window.id, from: window.rect, to: released)
-    try expect(changedZones(layout, row, area: lgArea) == [2, 3], "middle column rows only")
-    try expect(row.frames(in: lgArea)[1].rect.maxY == window.rect.minY + 913, "integer row edge")
+    try expect(changedZones(layout, row, area: wideArea) == [2, 3], "middle column rows only")
+    try expect(row.frames(in: wideArea)[1].rect.maxY == window.rect.minY + 913, "integer row edge")
     released.origin.x += 231
     released.size.width -= 231
     let corner = editor.resizeZone(layout, zone: window.id, from: window.rect, to: released)
-    try expect(changedZones(layout, corner, area: lgArea) == [1, 2, 3], "corner updates both splits")
-    try expect(corner.frames(in: lgArea)[1].rect == released, "both corner coordinates are reproduced exactly")
+    try expect(changedZones(layout, corner, area: wideArea) == [1, 2, 3], "corner updates both splits")
+    try expect(corner.frames(in: wideArea)[1].rect == released, "both corner coordinates are reproduced exactly")
 }
 
 checks.run("Stage B an outer edge has no split and Option and pause bypass the resize") {
-    let layout = try LayoutPreset.lg.makeLayout()
-    let zones = layout.frames(in: lgArea)
+    let layout = try LayoutPreset.fiveZones.makeLayout()
+    let zones = layout.frames(in: wideArea)
     let outer = zones[0]
     let extended = CGRect(x: -50, y: outer.rect.minY, width: outer.rect.width + 50, height: outer.rect.height)
-    try expect(SplitResize.adjusted(layout, area: lgArea, zone: outer.id, initial: outer.rect, released: extended,
+    try expect(SplitResize.adjusted(layout, area: wideArea, zone: outer.id, initial: outer.rect, released: extended,
                                    enabled: true, option: false) == nil, "no boundary past display border")
     let inner = zones[1]
     var smaller = inner.rect
     smaller.size.height -= 101
     for (enabled, option) in [(true, true), (false, false)] {
-        try expect(SplitResize.adjusted(layout, area: lgArea, zone: inner.id, initial: inner.rect, released: smaller,
+        try expect(SplitResize.adjusted(layout, area: wideArea, zone: inner.id, initial: inner.rect, released: smaller,
                                        enabled: enabled, option: option) == nil, "bypasses split resize")
     }
 }
@@ -1290,7 +1303,7 @@ checks.run("Stage B an outer edge of a nested split resolves to the nearest owni
 
 checks.run("Stage B portrait monitor resizes only its horizontal divider") {
     let area = CGRect(x: -1080, y: 30, width: 1080, height: 1890)
-    let layout = try LayoutPreset.dell.makeLayout()
+    let layout = try LayoutPreset.twoRows.makeLayout()
     let top = layout.frames(in: area)[0]
     var release = top.rect
     release.origin.x -= 44
@@ -1302,13 +1315,13 @@ checks.run("Stage B portrait monitor resizes only its horizontal divider") {
 }
 
 checks.run("Stage B recognizes restart windows, excludes manual moves and refits only changed zones") {
-    let layout = try LayoutPreset.lg.makeLayout()
-    let zones = layout.frames(in: lgArea)
+    let layout = try LayoutPreset.fiveZones.makeLayout()
+    let zones = layout.frames(in: wideArea)
     let top = zones[1]
     let bottom = zones[2]
     var resized = top.rect
     resized.size.height -= 150
-    let adjusted = LayoutEditor(area: lgArea).resizeZone(layout, zone: top.id, from: top.rect, to: resized)
+    let adjusted = LayoutEditor(area: wideArea).resizeZone(layout, zone: top.id, from: top.rect, to: resized)
     let restart = desktopWindow(10, frame: bottom.rect)
     let source = desktopWindow(11, frame: top.rect)
     let moved = desktopWindow(12, frame: top.rect.offsetBy(dx: 4, dy: 6))
@@ -1318,7 +1331,7 @@ checks.run("Stage B recognizes restart windows, excludes manual moves and refits
     let record = SnappedFrame(zone: top.id, frame: top.rect, originalSize: original)
     let monitor = try configMonitor().identity
     let jobs = SplitResize.affected(windows: [restart, desktopWindow(11, frame: resized), moved, knownManual, unaffected],
-                                   before: zones, after: adjusted.frames(in: lgArea), monitor: monitor,
+                                   before: zones, after: adjusted.frames(in: wideArea), monitor: monitor,
                                    recorded: [moved.identity: record], excluded: [knownManual.identity],
                                    resizing: source, resized: record)
     try expect(jobs.map(\.window) == [restart.identity, source.identity], "restart peer and resized window only")
@@ -1330,15 +1343,15 @@ checks.run("Stage B recognizes restart windows, excludes manual moves and refits
 checks.run("Stage B identical frames are safe only for the whole group and a common target") {
     let monitor = try configMonitor()
     guard let layout = monitor.effective else { throw CheckFailure(description: "missing layout") }
-    let zones = layout.frames(in: lgArea)
+    let zones = layout.frames(in: wideArea)
     let top = zones[1]
     var release = top.rect
     release.size.height -= 111
-    let after = LayoutEditor(area: lgArea).resizeZone(layout, zone: top.id, from: top.rect, to: release)
+    let after = LayoutEditor(area: wideArea).resizeZone(layout, zone: top.id, from: top.rect, to: release)
     let a = desktopWindow(20, frame: top.rect)
     let b = desktopWindow(21, frame: top.rect)
     let otherApp = desktopWindow(22, pid: 51, frame: top.rect)
-    let jobs = SplitResize.affected(windows: [a, b], before: zones, after: after.frames(in: lgArea),
+    let jobs = SplitResize.affected(windows: [a, b], before: zones, after: after.frames(in: wideArea),
                                    monitor: monitor.identity, recorded: [:], excluded: [])
     var queue = OutstandingRefits()
     queue.enqueue(jobs)
@@ -1352,9 +1365,9 @@ checks.run("Stage B identical frames are safe only for the whole group and a com
     guard case .ambiguous = queue.next(onScreen: [a, b]) else {
         throw CheckFailure(description: "must skip incomplete same-frame group")
     }
-    let alternate = LayoutEditor(area: lgArea).resizeZone(layout, zone: top.id, from: top.rect,
+    let alternate = LayoutEditor(area: wideArea).resizeZone(layout, zone: top.id, from: top.rect,
                                                          to: release.insetBy(dx: 0, dy: 30))
-    queue.enqueue([jobs[0]] + SplitResize.affected(windows: [b], before: zones, after: alternate.frames(in: lgArea),
+    queue.enqueue([jobs[0]] + SplitResize.affected(windows: [b], before: zones, after: alternate.frames(in: wideArea),
                                                   monitor: monitor.identity, recorded: [:], excluded: []))
     guard case .ambiguous = queue.next(onScreen: [a, b]) else {
         throw CheckFailure(description: "must skip a group with different targets")
@@ -1364,13 +1377,13 @@ checks.run("Stage B identical frames are safe only for the whole group and a com
 checks.run("Stage B interruption retains untouched and partially refitted windows, not hand-moved windows") {
     let monitor = try configMonitor()
     guard let layout = monitor.effective else { throw CheckFailure(description: "missing layout") }
-    let zones = layout.frames(in: lgArea)
+    let zones = layout.frames(in: wideArea)
     let top = zones[1]
     var release = top.rect
     release.size.height -= 113
-    let after = LayoutEditor(area: lgArea).resizeZone(layout, zone: top.id, from: top.rect, to: release)
+    let after = LayoutEditor(area: wideArea).resizeZone(layout, zone: top.id, from: top.rect, to: release)
     let windows = (30...33).map { desktopWindow(UInt32($0), frame: top.rect) }
-    let jobs = SplitResize.affected(windows: windows, before: zones, after: after.frames(in: lgArea),
+    let jobs = SplitResize.affected(windows: windows, before: zones, after: after.frames(in: wideArea),
                                    monitor: monitor.identity, recorded: [:], excluded: [])
     var queue = OutstandingRefits()
     queue.enqueue(jobs)
@@ -1407,12 +1420,12 @@ checks.run("Stage B interruption retains untouched and partially refitted window
 
 checks.run("Trial: one ineligible AX window prevents all writes to its identical-frame group") {
     let layout = try LayoutPreset.two.makeLayout()
-    let zones = layout.frames(in: lgArea)
+    let zones = layout.frames(in: wideArea)
     let zone = zones[0]
-    let adjusted = LayoutEditor(area: lgArea).resizeZone(layout, zone: zone.id, from: zone.rect,
+    let adjusted = LayoutEditor(area: wideArea).resizeZone(layout, zone: zone.id, from: zone.rect,
                                                         to: zone.rect.insetBy(dx: 100, dy: 0))
     let windows = [desktopWindow(71, frame: zone.rect), desktopWindow(72, frame: zone.rect)]
-    let jobs = SplitResize.affected(windows: windows, before: zones, after: adjusted.frames(in: lgArea),
+    let jobs = SplitResize.affected(windows: windows, before: zones, after: adjusted.frames(in: wideArea),
                                    monitor: try configMonitor().identity, recorded: [:], excluded: [])
     var queue = OutstandingRefits()
     queue.enqueue(jobs)
@@ -1427,14 +1440,14 @@ checks.run("Trial: one ineligible AX window prevents all writes to its identical
 
 checks.run("Trial: a refit window disappearing after the position write receives no size write") {
     let layout = try LayoutPreset.two.makeLayout()
-    let zones = layout.frames(in: lgArea)
+    let zones = layout.frames(in: wideArea)
     let zone = zones[1]
     let released = CGRect(x: zone.rect.minX + 100, y: zone.rect.minY,
                           width: zone.rect.width - 100, height: zone.rect.height)
-    let adjusted = LayoutEditor(area: lgArea).resizeZone(layout, zone: zone.id, from: zone.rect, to: released)
+    let adjusted = LayoutEditor(area: wideArea).resizeZone(layout, zone: zone.id, from: zone.rect, to: released)
     let window = desktopWindow(73, frame: zone.rect)
     let survivor = desktopWindow(74, frame: zone.rect)
-    let jobs = SplitResize.affected(windows: [window, survivor], before: zones, after: adjusted.frames(in: lgArea),
+    let jobs = SplitResize.affected(windows: [window, survivor], before: zones, after: adjusted.frames(in: wideArea),
                                    monitor: try configMonitor().identity, recorded: [:], excluded: [])
     var queue = OutstandingRefits()
     queue.enqueue(jobs)
@@ -1471,14 +1484,14 @@ checks.run("Trial: a refit window disappearing after the position write receives
 checks.run("Stage B resetting adjusted ratios refits the affected surviving zone IDs") {
     var monitor = try configMonitor()
     guard let base = monitor.effective else { throw CheckFailure(description: "missing base layout") }
-    let top = base.frames(in: lgArea)[1]
+    let top = base.frames(in: wideArea)[1]
     var shifted = top.rect
     shifted.size.height -= 135
-    let adjusted = LayoutEditor(area: lgArea).resizeZone(base, zone: top.id, from: top.rect, to: shifted)
+    let adjusted = LayoutEditor(area: wideArea).resizeZone(base, zone: top.id, from: top.rect, to: shifted)
     try expect(monitor.adjust(adjusted), "persists the adjusted structure")
-    let before = adjusted.frames(in: lgArea)
+    let before = adjusted.frames(in: wideArea)
     monitor.resetRatios()
-    guard let after = monitor.effective?.frames(in: lgArea) else { throw CheckFailure(description: "missing reset layout") }
+    guard let after = monitor.effective?.frames(in: wideArea) else { throw CheckFailure(description: "missing reset layout") }
     let windows = before.enumerated().map { desktopWindow(UInt32($0.offset + 40), frame: $0.element.rect) }
     let jobs = SplitResize.affected(windows: windows, before: before, after: after,
                                    monitor: monitor.identity, recorded: [:], excluded: [])
@@ -1553,16 +1566,16 @@ checks.run("The menu icon warns for pending permission or a real failure and sho
 
 checks.run("Refit publication finishes immediately only when the expected frames are visible") {
     guard let layout = try configMonitor().effective else { throw CheckFailure(description: "missing layout") }
-    let zone = layout.frames(in: lgArea)[1]
+    let zone = layout.frames(in: wideArea)[1]
     var target = zone.rect
     target.size.height -= 105
-    let next = LayoutEditor(area: lgArea).resizeZone(layout, zone: zone.id, from: zone.rect, to: target)
+    let next = LayoutEditor(area: wideArea).resizeZone(layout, zone: zone.id, from: zone.rect, to: target)
     let first = desktopWindow(72, frame: zone.rect)
     let second = desktopWindow(73, frame: zone.rect)
     let monitor = try configMonitor().identity
     var queue = OutstandingRefits()
-    queue.enqueue(SplitResize.affected(windows: [first, second], before: layout.frames(in: lgArea),
-                                       after: next.frames(in: lgArea), monitor: monitor, recorded: [:], excluded: []))
+    queue.enqueue(SplitResize.affected(windows: [first, second], before: layout.frames(in: wideArea),
+                                       after: next.frames(in: wideArea), monitor: monitor, recorded: [:], excluded: []))
     guard case let .group(group) = queue.next(onScreen: [first, second]) else {
         throw CheckFailure(description: "missing publication test group")
     }

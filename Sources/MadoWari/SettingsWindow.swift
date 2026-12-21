@@ -5,14 +5,14 @@ import Observation
 import SwiftUI
 
 enum SplitTemplate: String, CaseIterable, Identifiable {
-    case single, lg, dell, portraitWide, portraitThree, two, three, four, six, eight
+    case single, fiveZones, twoRows, portraitWide, portraitThree, two, three, four, six, eight
     var id: Self { self }
 
     var title: String {
         switch self {
         case .single: "全面"
-        case .lg: "横長・5区画（1・2・2段）"
-        case .dell: "上下2段（均等）"
+        case .fiveZones: "横長・5区画（1・2・2段）"
+        case .twoRows: "上下2段（均等）"
         case .portraitWide: "上下2段（60・40%）"
         case .portraitThree: "上下3段"
         case .two: "左右2列"
@@ -30,8 +30,8 @@ enum SplitTemplate: String, CaseIterable, Identifiable {
             return try LayoutCore.Layout(root: .split(axis: .rows, children: [.zone(UUID()), .zone(UUID())],
                                            ratios: [0.6, 0.4]))
         case .portraitThree: return try LayoutPreset.grid(columnWidths: [1], rowCounts: [3])
-        case .lg: return try LayoutPreset.lg.makeLayout()
-        case .dell: return try LayoutPreset.dell.makeLayout()
+        case .fiveZones: return try LayoutPreset.fiveZones.makeLayout()
+        case .twoRows: return try LayoutPreset.twoRows.makeLayout()
         case .two: return try LayoutPreset.two.makeLayout()
         case .three: return try LayoutPreset.three.makeLayout()
         case .four: return try LayoutPreset.four.makeLayout()

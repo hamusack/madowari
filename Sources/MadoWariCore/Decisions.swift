@@ -3,20 +3,26 @@ import CoreGraphics
 import LayoutCore
 
 public enum DisplayLayout: String {
-    case lg, portrait, full
+    case ultrawide, portrait, full
 
-    public init(name: String, width: Int, height: Int) {
-        if name.localizedCaseInsensitiveContains("LG ULTRAWIDE") {
-            self = .lg
+    public init(width: Int, height: Int) {
+        guard width > 0, height > 0 else {
+            self = .full
+            return
+        }
+        if height > width {
+            self = .portrait
+        } else if width / 2 >= height {
+            self = .ultrawide
         } else {
-            self = height > width ? .portrait : .full
+            self = .full
         }
     }
 
     public func layout() throws -> Layout {
         switch self {
-        case .lg: return try LayoutPreset.lg.makeLayout()
-        case .portrait: return try LayoutPreset.dell.makeLayout()
+        case .ultrawide: return try LayoutPreset.fiveZones.makeLayout()
+        case .portrait: return try LayoutPreset.twoRows.makeLayout()
         case .full: return try LayoutPreset.grid(columnWidths: [1], rowCounts: [1])
         }
     }
